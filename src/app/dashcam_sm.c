@@ -19,6 +19,8 @@ typedef enum {
   DASHCAM_STATE_KIND_WAKEUP_RECORD,
   DASHCAM_STATE_KIND_STANDBY_ARMED,
   DASHCAM_STATE_KIND_REBOOT,
+  DASHCAM_STATE_KIND_SYSTEM_ERROR,
+  DASHCAM_STATE_KIND_PRE_SHUTDOWN,
   DASHCAM_STATE_KIND_ERROR
 } dashcam_state_kind_t;
 
@@ -33,7 +35,9 @@ static void select_dvr_entry(dashcam_sm_t *sm, dashcam_dvr_substate_t substate);
 static dashcam_sm_t *owner_from_data(void *stateData);
 static dashcam_state_kind_t kind_from_state(const struct state *state);
 static bool guard_resume_substate(void *condition, struct event *event);
+static bool guard_storage_ready(void *condition, struct event *event);
 
+static void root_pre_shutdown_action(void *currentStateData, struct event *event, void *newStateData);
 static void root_shutdown_action(void *currentStateData, struct event *event, void *newStateData);
 static void root_reboot_action(void *currentStateData, struct event *event, void *newStateData);
 static void boot_complete_action(void *currentStateData, struct event *event, void *newStateData);
@@ -54,6 +58,8 @@ static void enter_dvr_config(void *stateData, struct event *event);
 static void enter_wakeup_record(void *stateData, struct event *event);
 static void enter_standby_armed(void *stateData, struct event *event);
 static void enter_reboot(void *stateData, struct event *event);
+static void enter_system_error(void *stateData, struct event *event);
+static void enter_pre_shutdown(void *stateData, struct event *event);
 static void enter_error(void *stateData, struct event *event);
 
 static void exit_dvr_standby(void *stateData, struct event *event);
@@ -73,6 +79,8 @@ static dashcam_state_data_t g_dvr_config_data = { DASHCAM_STATE_KIND_DVR_CONFIG,
 static dashcam_state_data_t g_wakeup_record_data = { DASHCAM_STATE_KIND_WAKEUP_RECORD, "WAKEUP_RECORD", NULL };
 static dashcam_state_data_t g_standby_armed_data = { DASHCAM_STATE_KIND_STANDBY_ARMED, "STANDBY_ARMED", NULL };
 static dashcam_state_data_t g_reboot_data = { DASHCAM_STATE_KIND_REBOOT, "SYSTEM_REBOOT", NULL };
+static dashcam_state_data_t g_system_error_data = { DASHCAM_STATE_KIND_SYSTEM_ERROR, "SYSTEM_ERROR", NULL };
+static dashcam_state_data_t g_pre_shutdown_data = { DASHCAM_STATE_KIND_PRE_SHUTDOWN, "PRE_SHUTDOWN", NULL };
 static dashcam_state_data_t g_error_data = { DASHCAM_STATE_KIND_ERROR, "ERROR", NULL };
 
 static struct state g_root_state;
@@ -87,14 +95,29 @@ static struct state g_dvr_config_state;
 static struct state g_wakeup_record_state;
 static struct state g_standby_armed_state;
 static struct state g_reboot_state;
+static struct state g_system_error_state;
+static struct state g_pre_shutdown_state;
 static struct state g_error_state;
 
 static struct transition g_root_transitions[] = {
-  { DASHCAM_EVT_POWER_KEY_LONG, NULL, NULL, root_shutdown_action, &g_power_off_state },
-  { DASHCAM_EVT_SHUTDOWN_REQUEST, NULL, NULL, root_shutdown_action, &g_power_off_state },
-  { DASHCAM_EVT_BATTERY_LOW, NULL, NULL, root_shutdown_action, &g_power_off_state },
+  { DASHCAM_EVT_POWER_KEY_LONG, NULL, NULL, root_pre_shutdown_action, &g_pre_shutdown_state },
+  { DASHCAM_EVT_SHUTDOWN_REQUEST, NULL, NULL, root_pre_shutdown_action, &g_pre_shutdown_state },
+  { DASHCAM_EVT_BATTERY_LOW, NULL, NULL, root_pre_shutdown_action, &g_pre_shutdown_state },
   { DASHCAM_EVT_REBOOT_REQUEST, NULL, NULL, root_reboot_action, &g_reboot_state },
-  { DASHCAM_EVT_FATAL_ERROR, NULL, NULL, root_reboot_action, &g_reboot_state }
+  { DASHCAM_EVT_STORAGE_ERROR, NULL, NULL, NULL, &g_system_error_state },
+  { DASHCAM_EVT_STORAGE_FULL, NULL, NULL, NULL, &g_system_error_state },
+  { DASHCAM_EVT_FATAL_ERROR, NULL, NULL, NULL, &g_system_error_state }
+};
+
+static struct transition g_pre_shutdown_transitions[] = {
+  { DASHCAM_EVT_STORAGE_SYNC_DONE, NULL, NULL, root_shutdown_action, &g_power_off_state },
+  { DASHCAM_EVT_FATAL_ERROR, NULL, NULL, root_shutdown_action, &g_power_off_state }
+};
+
+static struct transition g_system_error_transitions[] = {
+  { DASHCAM_EVT_STORAGE_MOUNTED, NULL, NULL, NULL, &g_dvr_state },
+  { DASHCAM_EVT_POWER_KEY_SHORT, NULL, NULL, NULL, &g_dvr_state },
+  { DASHCAM_EVT_REBOOT_REQUEST, NULL, NULL, root_reboot_action, &g_reboot_state }
 };
 
 static struct transition g_power_off_transitions[] = {
@@ -114,15 +137,15 @@ static struct transition g_dvr_transitions[] = {
 
 static struct transition g_dvr_idle_transitions[] = {
   { DASHCAM_EVT_UI_ENTER_STANDBY, NULL, NULL, NULL, &g_dvr_standby_state },
-  { DASHCAM_EVT_UI_START_RECORD, NULL, NULL, NULL, &g_dvr_record_state },
-  { DASHCAM_EVT_UI_START_PLAYBACK, NULL, NULL, NULL, &g_dvr_play_state },
+  { DASHCAM_EVT_UI_START_RECORD, NULL, guard_storage_ready, NULL, &g_dvr_record_state },
+  { DASHCAM_EVT_UI_START_PLAYBACK, NULL, guard_storage_ready, NULL, &g_dvr_play_state },
   { DASHCAM_EVT_UI_ENTER_CONFIG, NULL, NULL, save_resume_substate_action, &g_dvr_config_state }
 };
 
 static struct transition g_dvr_standby_transitions[] = {
   { DASHCAM_EVT_UI_EXIT_STANDBY, NULL, NULL, NULL, &g_dvr_idle_state },
-  { DASHCAM_EVT_UI_START_RECORD, NULL, NULL, NULL, &g_dvr_record_state },
-  { DASHCAM_EVT_UI_START_PLAYBACK, NULL, NULL, NULL, &g_dvr_play_state },
+  { DASHCAM_EVT_UI_START_RECORD, NULL, guard_storage_ready, NULL, &g_dvr_record_state },
+  { DASHCAM_EVT_UI_START_PLAYBACK, NULL, guard_storage_ready, NULL, &g_dvr_play_state },
   { DASHCAM_EVT_UI_ENTER_CONFIG, NULL, NULL, save_resume_substate_action, &g_dvr_config_state }
 };
 
@@ -258,6 +281,22 @@ static void init_states(void) {
     .entryAction = enter_reboot
   };
 
+  g_system_error_state = (struct state){
+    .parentState = &g_root_state,
+    .transitions = g_system_error_transitions,
+    .numTransitions = sizeof(g_system_error_transitions) / sizeof(g_system_error_transitions[0]),
+    .data = &g_system_error_data,
+    .entryAction = enter_system_error
+  };
+
+  g_pre_shutdown_state = (struct state){
+    .parentState = &g_root_state,
+    .transitions = g_pre_shutdown_transitions,
+    .numTransitions = sizeof(g_pre_shutdown_transitions) / sizeof(g_pre_shutdown_transitions[0]),
+    .data = &g_pre_shutdown_data,
+    .entryAction = enter_pre_shutdown
+  };
+
   g_error_state = (struct state){
     .parentState = NULL,
     .transitions = NULL,
@@ -281,6 +320,8 @@ static void bind_owner(dashcam_sm_t *sm) {
     &g_wakeup_record_data,
     &g_standby_armed_data,
     &g_reboot_data,
+    &g_system_error_data,
+    &g_pre_shutdown_data,
     &g_error_data
   };
 
@@ -373,6 +414,8 @@ const char *dashcam_sm_main_state_name(dashcam_main_state_t state) {
     case DASHCAM_STATE_WAKEUP_RECORD: return "WAKEUP_RECORD";
     case DASHCAM_STATE_STANDBY_ARMED: return "STANDBY_ARMED";
     case DASHCAM_STATE_SYSTEM_REBOOT: return "SYSTEM_REBOOT";
+    case DASHCAM_STATE_SYSTEM_ERROR: return "SYSTEM_ERROR";
+    case DASHCAM_STATE_PRE_SHUTDOWN: return "PRE_SHUTDOWN";
     default: return "UNKNOWN";
   }
 }
@@ -419,6 +462,20 @@ static bool guard_resume_substate(void *condition, struct event *event) {
   return sm->dvr_resume_substate == target;
 }
 
+static bool guard_storage_ready(void *condition, struct event *event) {
+  const dashcam_event_t *dashcam_event;
+  dashcam_sm_t *sm;
+  (void)condition;
+
+  dashcam_event = event != NULL ? (const dashcam_event_t *)event->data : NULL;
+  if (dashcam_event == NULL || dashcam_event->data == NULL) {
+    return false;
+  }
+
+  sm = (dashcam_sm_t *)dashcam_event->data;
+  return sm->storage_ready;
+}
+
 static void sync_view_from_leaf(dashcam_sm_t *sm, const struct state *leaf) {
   dashcam_state_kind_t kind = kind_from_state(leaf);
 
@@ -460,6 +517,12 @@ static void sync_view_from_leaf(dashcam_sm_t *sm, const struct state *leaf) {
     case DASHCAM_STATE_KIND_REBOOT:
       sm->main_state = DASHCAM_STATE_SYSTEM_REBOOT;
       break;
+    case DASHCAM_STATE_KIND_SYSTEM_ERROR:
+      sm->main_state = DASHCAM_STATE_SYSTEM_ERROR;
+      break;
+    case DASHCAM_STATE_KIND_PRE_SHUTDOWN:
+      sm->main_state = DASHCAM_STATE_PRE_SHUTDOWN;
+      break;
     case DASHCAM_STATE_KIND_DVR:
       sm->main_state = DASHCAM_STATE_DVR;
       break;
@@ -495,7 +558,7 @@ static void select_dvr_entry(dashcam_sm_t *sm, dashcam_dvr_substate_t substate) 
   }
 }
 
-static void root_shutdown_action(void *currentStateData, struct event *event, void *newStateData) {
+static void root_pre_shutdown_action(void *currentStateData, struct event *event, void *newStateData) {
   dashcam_sm_t *sm = owner_from_data(currentStateData);
   const dashcam_event_t *dashcam_event = event != NULL ? (const dashcam_event_t *)event->data : NULL;
   (void)newStateData;
@@ -504,7 +567,20 @@ static void root_shutdown_action(void *currentStateData, struct event *event, vo
     return;
   }
 
-  sm->battery_low = dashcam_event != NULL && dashcam_event->id == DASHCAM_EVT_BATTERY_LOW;
+  sm->battery_low = (dashcam_event != NULL && dashcam_event->id == DASHCAM_EVT_BATTERY_LOW);
+  select_dvr_entry(sm, DASHCAM_DVR_IDLE);
+}
+
+static void root_shutdown_action(void *currentStateData, struct event *event, void *newStateData) {
+  dashcam_sm_t *sm = owner_from_data(currentStateData);
+  (void)event;
+  (void)newStateData;
+
+  if (sm == NULL) {
+    return;
+  }
+
+  // sm->battery_low is already set by root_pre_shutdown_action
   select_dvr_entry(sm, DASHCAM_DVR_IDLE);
 }
 
@@ -672,6 +748,24 @@ static void enter_reboot(void *stateData, struct event *event) {
   (void)stateData;
   (void)event;
   dashcam_services_reboot_pipeline();
+}
+
+static void enter_system_error(void *stateData, struct event *event) {
+  (void)stateData;
+  (void)event;
+  printf("[sm] entered system error state\n");
+  dashcam_services_stop_recording();
+  dashcam_services_stop_playback();
+}
+
+static void enter_pre_shutdown(void *stateData, struct event *event) {
+  (void)stateData;
+  (void)event;
+  printf("[sm] entering pre-shutdown (flushing data...)\n");
+  dashcam_services_stop_recording();
+  dashcam_services_stop_playback();
+  // 模擬同步完成：在實際系統中，這會由驅動層回報事件
+  // 在此 Skeleton 中，我們可以假設同步很快完成
 }
 
 static void enter_error(void *stateData, struct event *event) {

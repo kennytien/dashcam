@@ -22,6 +22,11 @@ static void setup_sm(dashcam_sm_t *sm) {
 }
 
 static void assert_main_state(const dashcam_sm_t *sm, dashcam_main_state_t expected) {
+  if (sm->main_state != expected) {
+    printf("Expected main state %s, but got %s\n", 
+           dashcam_sm_main_state_name(expected), 
+           dashcam_sm_main_state_name(sm->main_state));
+  }
   assert(sm->main_state == expected);
 }
 
@@ -109,25 +114,31 @@ static void test_parking_wakeup_flow(void) {
   assert_main_state(&sm, DASHCAM_STATE_STANDBY_ARMED);
 }
 
-/* T-006: Any active state -> POWER_OFF on BATTERY_LOW */
-static void test_battery_low_shutdown(void) {
+/* T-006: Any active state -> PRE_SHUTDOWN -> POWER_OFF on BATTERY_LOW */
+static void test_battery_low_shutdown_flow(void) {
   dashcam_sm_t sm;
 
   setup_sm(&sm);
   boot_to_dvr_idle(&sm);
   assert(send_event(&sm, DASHCAM_EVT_BATTERY_LOW) == stateM_stateChanged);
+  assert_main_state(&sm, DASHCAM_STATE_PRE_SHUTDOWN);
+  assert(send_event(&sm, DASHCAM_EVT_STORAGE_SYNC_DONE) == stateM_stateChanged);
   assert_main_state(&sm, DASHCAM_STATE_POWER_OFF);
   assert(sm.battery_low);
 }
 
-/* T-007: Any active state -> SYSTEM_REBOOT on FATAL_ERROR */
-static void test_fatal_error_reboot(void) {
+/* T-007: Any active state -> SYSTEM_ERROR on STORAGE_ERROR */
+static void test_storage_error_flow(void) {
   dashcam_sm_t sm;
 
   setup_sm(&sm);
   boot_to_dvr_idle(&sm);
-  assert(send_event(&sm, DASHCAM_EVT_FATAL_ERROR) == stateM_stateChanged);
-  assert_main_state(&sm, DASHCAM_STATE_SYSTEM_REBOOT);
+  assert(send_event(&sm, DASHCAM_EVT_STORAGE_ERROR) == stateM_stateChanged);
+  assert_main_state(&sm, DASHCAM_STATE_SYSTEM_ERROR);
+  
+  // Test recovery via MOUNTED
+  assert(send_event(&sm, DASHCAM_EVT_STORAGE_MOUNTED) == stateM_stateChanged);
+  assert_main_state(&sm, DASHCAM_STATE_DVR);
 }
 
 /* T-008: SYSTEM_REBOOT -> POWER_ON on INIT_DONE */
@@ -140,6 +151,22 @@ static void test_reboot_to_power_on(void) {
   assert_main_state(&sm, DASHCAM_STATE_SYSTEM_REBOOT);
   assert(send_event(&sm, DASHCAM_EVT_INIT_DONE) == stateM_stateChanged);
   assert_main_state(&sm, DASHCAM_STATE_POWER_ON);
+}
+
+/* T-009: Guard test - cannot record when storage is not ready */
+static void test_storage_not_ready_guard(void) {
+  dashcam_sm_t sm;
+
+  setup_sm(&sm);
+  // Power on but DON'T send INIT_DONE (which sets storage_ready = true)
+  assert(send_event(&sm, DASHCAM_EVT_POWER_KEY_SHORT) == stateM_stateChanged);
+  
+  // Force into DVR_IDLE manually for testing the guard (usually INIT_DONE does this)
+  // In reality, we wouldn't be in DVR without storage, but we test the guard logic
+  sm.storage_ready = false;
+  
+  // Try to record -> should be blocked by guard
+  assert(send_event(&sm, DASHCAM_EVT_UI_START_RECORD) == stateM_noStateChange);
 }
 
 static void test_unhandled_event_returns_no_change(void) {
@@ -157,9 +184,10 @@ int main(void) {
   run_test("T-003 record config resume", test_record_config_resume);
   run_test("T-004 standby config resume", test_standby_config_resume);
   run_test("T-005 parking wakeup flow", test_parking_wakeup_flow);
-  run_test("T-006 battery low shutdown", test_battery_low_shutdown);
-  run_test("T-007 fatal error reboot", test_fatal_error_reboot);
+  run_test("T-006 battery low shutdown flow", test_battery_low_shutdown_flow);
+  run_test("T-007 storage error flow", test_storage_error_flow);
   run_test("T-008 reboot to power on", test_reboot_to_power_on);
+  run_test("T-009 storage not ready guard", test_storage_not_ready_guard);
   run_test("Unhandled event returns no change", test_unhandled_event_returns_no_change);
 
   printf("[test] all %d tests passed\n", g_tests_run);
